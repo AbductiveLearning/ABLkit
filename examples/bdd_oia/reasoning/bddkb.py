@@ -68,3 +68,16 @@ class BDDKB(KBBase):
         turn_right = can_turn_right and int(not cannot_turn_right)
 
         return move_forward, stop, turn_left, turn_right
+
+    def logic_forward_batch(self, attrs):
+        """Map [..., 21] concept assignments to four binary driving actions."""
+        import torch
+
+        a = attrs.bool()
+        obstacle = a[..., 5:9].any(-1)
+        legal = ~(a[..., 0] & a[..., 3]) & (a[..., 2] != obstacle)
+        stop = a[..., 3] | a[..., 4] | obstacle
+        forward = a[..., :3].any(-1) & ~stop
+        left = a[..., 9:12].any(-1) & ~a[..., 12:15].any(-1)
+        right = a[..., 15:18].any(-1) & ~a[..., 18:21].any(-1)
+        return torch.stack((forward, stop, left, right), dim=-1) & legal[..., None]

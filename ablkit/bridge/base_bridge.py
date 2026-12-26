@@ -69,6 +69,12 @@ class BaseBridge(metaclass=ABCMeta):
             for i in range(len(data_examples.abduced_pseudo_label))
             if data_examples.abduced_pseudo_label[i]
         ]
+        # A full integer gather repeatedly concatenates ListData fields. Avoid
+        # this quadratic copy on the opt-in path when no example was rejected.
+        if getattr(self.reasoner, "tensor_backend", None) is not None and len(
+            non_empty_idx
+        ) == len(data_examples):
+            return data_examples
         data_examples.update(data_examples[non_empty_idx])
         return data_examples
 

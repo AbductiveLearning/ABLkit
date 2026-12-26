@@ -54,7 +54,27 @@ class KBBase(ABC):
     ``pseudo_label_list`` and override the ``logic_forward`` function (specifying how to
     perform logical reasoning). After that, other operations (e.g. how to perform abductive
     reasoning) will be automatically set up.
+
+    Alternatively implement only logic_forward_batch(assignments) returning a
+    tensor of numeric results. Input shape is [batch, candidates, symbols].
+    An optional second parameter receives a list of X values, one per batch row.
+    The derived scalar method uses a singleton CPU batch, including for metrics.
     """
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if cls.logic_forward is KBBase.logic_forward and hasattr(cls, "logic_forward_batch"):
+            # Supply the scalar API for metrics, search fallback and ordinary callers.
+            def scalar(self, pseudo_label, x=None):
+                import torch
+
+                args = ([x],) if self._batch_args == 2 else ()
+                result = self.logic_forward_batch(torch.as_tensor([[pseudo_label]]), *args)
+                value = result[0, 0].tolist()
+                return tuple(value) if isinstance(value, list) else value
+
+            cls.logic_forward = scalar
+            cls._batch_scalar = scalar
 
     def __init__(
         self,
@@ -75,6 +95,15 @@ class KBBase(ABC):
 
         argspec = inspect.getfullargspec(self.logic_forward)
         self._num_args = len(argspec.args) - 1
+        self._batch_args = 0
+        if hasattr(self, "logic_forward_batch"):
+            self._batch_args = len(inspect.signature(self.logic_forward_batch).parameters)
+            if self._batch_args not in (1, 2):
+                raise TypeError("Expected logic_forward_batch(assignments[, examples])")
+            if type(self).logic_forward is getattr(type(self), "_batch_scalar", None):
+                self._num_args = self._batch_args
+                # The legacy cache does not namespace keys by rule.
+                self.use_cache = False
         if (
             self._num_args == 2 and self.use_cache
         ):  # If the logic_forward function has 2 arguments, then disable cache

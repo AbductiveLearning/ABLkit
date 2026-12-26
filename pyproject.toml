@@ -52,3 +52,6 @@ test = [
 [tool.setuptools.packages.find]
 include = ["ablkit*"]
 namespaces = false
+
+[tool.setuptools.package-data]
+"ablkit.reasoning" = ["*.cu", "*.cuh"]

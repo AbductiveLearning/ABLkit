@@ -38,6 +38,8 @@ class Reasoner:
         abduced label. It can be either a string representing a predefined distance
         function or a callable function. The available predefined distance functions:
         'hamming' | 'confidence' | 'avg_confidence' | 'similarity' | 'rejection'.
+        'binary_nll' scores binary concepts from one sigmoid probability per
+        symbol using the sum of negative log likelihoods with epsilon 1e-6.
         'hamming' directly calculates the Hamming distance between the predicted
         pseudo-label in the data example and each candidate. 'confidence' and
         'avg_confidence' calculate the confidence distance between the predicted
@@ -66,6 +68,18 @@ class Reasoner:
         when performing abductive reasoning. Defaults to 0.
     use_zoopt : bool, optional
         Whether to use ZOOpt library during abductive reasoning. Defaults to False.
+    backend : str, optional
+        "python" (default) preserves scalar search. "tensor" batches supported
+        inputs and uses fused rules when CUDA and nvcc are available. Clear
+        tensor_backend after modifying a rule or its label mapping.
+    device : str or torch.device, optional
+        Tensor backend device. Defaults to CUDA if available, otherwise CPU.
+    candidate_provider : callable, optional
+        Called as (data, indices, label_to_idx, device) to build a CandidateBatch.
+        Standard GroundKB lookup and KBBase.logic_forward_batch need no callback.
+    batch_cost : callable, optional
+        Called as (data, indices, pool) for hard supervision. Return a floating
+        cost matrix [B, N] on the pool device. Keep dist_func for scalar fallback.
     """
 
     def __init__(
@@ -76,8 +90,21 @@ class Reasoner:
         max_revision: Union[int, float] = -1,
         require_more_revision: int = 0,
         use_zoopt: bool = False,
+        *,
+        backend="python",
+        device=None,
+        candidate_provider=None,
+        batch_cost=None,
     ):
+        from .batch import build_backend
+
+        self.backend = backend
+        self.tensor_backend = build_backend(
+            backend, device, candidate_provider, batch_cost
+        )
         self.kb = kb
+        if dist_func == "binary_nll" and len(kb.pseudo_label_list) != 2:
+            raise ValueError("binary_nll requires two classes")
         self._check_valid_dist(dist_func)
         self.dist_func = dist_func
         self.use_zoopt = use_zoopt
@@ -95,7 +122,8 @@ class Reasoner:
 
     def _check_valid_dist(self, dist_func):
         if isinstance(dist_func, str):
-            valid = ["hamming", "confidence", "avg_confidence", "similarity", "rejection"]
+            valid = ["hamming", "confidence", "avg_confidence", "similarity", "rejection",
+                     "binary_nll"]
             if dist_func not in valid:
                 raise NotImplementedError(
                     f"Valid options for predefined dist_func are {valid}, "
@@ -186,6 +214,11 @@ class Reasoner:
         """
         if self.dist_func == "hamming":
             return hamming_dist(data_example.pred_pseudo_label, candidates)
+        elif self.dist_func == "binary_nll":
+            p = np.asarray(data_example.pred_prob).reshape(-1, 1)
+            probs = np.concatenate([1 - p, p], axis=1)
+            indices = [[self.label_to_idx[x] for x in row] for row in candidates]
+            return -np.log(probs[np.arange(len(p)), indices] + 1e-6).sum(axis=1)
         elif self.dist_func == "confidence":
             candidates_idxs = [[self.label_to_idx[x] for x in c] for c in candidates]
             return confidence_dist(data_example.pred_prob, candidates_idxs)
@@ -371,11 +404,26 @@ class Reasoner:
         candidate = self._get_one_candidate(data_example, candidates, reasoning_results)
         return candidate
 
+    def abduce_tensor(self, probabilities, targets):
+        """Return CUDA long [B,M], with -1 for unsolved rows.
+
+        Supply float32 [B,M,C] probabilities or [B,M] for binary_nll,
+        and integral targets on the same CUDA device. No host fallback.
+        """
+        if type(self) is not Reasoner or not getattr(self.tensor_backend, "compiles_rules", False):
+            raise ValueError("abduce_tensor requires a tensor Reasoner with CUDA and nvcc")
+        return self.tensor_backend.resident(self, probabilities, targets)
+
     def batch_abduce(self, data_examples: ListData) -> List[List[Any]]:
         """
         Perform abductive reasoning on the given prediction data examples.
         For detailed information, refer to ``abduce``.
         """
+        if self.tensor_backend is not None and type(self) is Reasoner:
+            result = self.tensor_backend.run(self, data_examples)
+            if result is not None:
+                data_examples.abduced_pseudo_label = result
+                return result
         abduced_pseudo_label = [self.abduce(data_example) for data_example in data_examples]
         data_examples.abduced_pseudo_label = abduced_pseudo_label
         return abduced_pseudo_label
@@ -385,6 +433,11 @@ class Reasoner:
         Perform abductive reasoning on the given prediction data examples, using supervised data
         when gt_pseudo_label is given.
         """
+        if self.tensor_backend is not None and type(self) is Reasoner:
+            result = self.tensor_backend.run(self, data_examples, supervised=True)
+            if result is not None:
+                data_examples.abduced_pseudo_label = result
+                return result
         abduced_pseudo_label = [
             (
                 data_example.gt_pseudo_label
@@ -446,6 +499,9 @@ class A3BLReasoner(Reasoner):
     multi_label : bool, optional
         Whether the underlying task is multi-label (each symbol is a binary vector
         rather than a single class index). Defaults to False.
+    backend, device, candidate_provider : optional
+        See Reasoner. Identity mappings support batched search and aggregation.
+        Candidate order and multiplicity must match the scalar knowledge base.
     """
 
     def __init__(
@@ -459,9 +515,14 @@ class A3BLReasoner(Reasoner):
         topK: int = 16,
         temperature: float = 0.2,
         multi_label: bool = False,
+        *,
+        backend="python",
+        device=None,
+        candidate_provider=None,
     ):
         super().__init__(
-            kb, dist_func, idx_to_label, max_revision, require_more_revision, use_zoopt
+            kb, dist_func, idx_to_label, max_revision, require_more_revision, use_zoopt,
+            backend=backend, device=device, candidate_provider=candidate_provider,
         )
         import torch
 
@@ -595,11 +656,27 @@ class A3BLReasoner(Reasoner):
         )
         return aggregated_labels, topk_candidates[0]
 
+    def abduce_multilabel_tensor(self, probabilities, targets, context=None):
+        """Return hard labels and BCE targets [B,M] with -1 for unsolved rows.
+
+        Use sigmoid probabilities, aligned targets and optional per-example
+        context on the same device. Top-1 stays on device. Other K values use
+        the original host heap after batched search.
+        """
+        if type(self) is not A3BLReasoner or self.tensor_backend is None:
+            raise ValueError("Use A3BLReasoner with backend='tensor'")
+        return self.tensor_backend.multilabel(self, probabilities, targets, context)
+
     def batch_abduce(self, data_examples: ListData) -> List[List[Any]]:
         """
         Perform abductive reasoning on the given prediction data examples.
         For detailed information, refer to ``abduce``.
         """
+        if self.tensor_backend is not None and type(self) is A3BLReasoner:
+            result = self.tensor_backend.run(self, data_examples, soft=True)
+            if result is not None:
+                data_examples.abduced_soft_label, data_examples.abduced_pseudo_label = result
+                return result[0]
         abduced_soft_label, abduced_pseudo_label = zip(
             *[self.abduce(data_example) for data_example in data_examples]
         )
