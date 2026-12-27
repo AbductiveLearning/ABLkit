@@ -105,3 +105,11 @@ def test_numpy_targets_keep_scalar_comparison_in_mixed_batch():
     expected = Reasoner(kb, "hamming").batch_abduce(examples(*targets))
     assert expected == [[0], [1], [1], [0]]
     assert tensor(kb).batch_abduce(examples(*targets)) == expected
+
+
+def test_numpy_float_target_preserves_installed_numpy_promotion():
+    # Python float == np.float32 uses different promotion in NumPy 1.x and 2.x.
+    kb = SumKB([0.0, 0.1], max_err=0, use_cache=False)
+    targets = (0.1, np.float32(0.1))
+    expected = Reasoner(kb, "hamming").batch_abduce(examples(*targets))
+    assert tensor(kb).batch_abduce(examples(*targets)) == expected

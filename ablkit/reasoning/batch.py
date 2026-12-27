@@ -202,6 +202,14 @@ class TensorBackend:
                 return None
             if any(isinstance(x, (list, np.ndarray)) for x in pred):
                 return None
+            # NumPy 1.x and 2.x promote Python scalars differently when
+            # comparing to float16/32. Keep those rows on the original path.
+            if dynamic and isinstance(data.Y[i], np.floating) and not isinstance(data.Y[i], float):
+                if soft:
+                    targets[i], hard[i] = r.abduce(data[i])
+                else:
+                    hard[i] = r.abduce(data[i])
+                continue
             buckets[len(pred)].append(i)
         for length, indices in buckets.items():
             # np.average may use pairwise summation for longer contiguous axes.
