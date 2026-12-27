@@ -5,6 +5,9 @@ Implement a batch rule on a numeric vocabulary to opt in. The input has shape
 [examples, candidates, symbols]. Return one result per candidate on the same
 device, optionally with trailing target dimensions. A batch-only rule must
 also work on CPU for singleton calls from metrics and scalar fallback.
+If a subclass overrides only `logic_forward`, ordinary tensor search falls
+back to that scalar rule. Override `logic_forward_batch` too to re-enable
+batching. Resident training requires a matching batch rule.
 
 ```python
 from ablkit.data import ListData

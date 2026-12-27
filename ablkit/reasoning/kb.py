@@ -11,6 +11,7 @@ import logging
 import os
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from functools import cached_property
 from itertools import combinations, product
 from multiprocessing import Pool
 from typing import Any, Callable, List, Optional
@@ -69,7 +70,10 @@ class KBBase(ABC):
                 import torch
 
                 args = ([x],) if self._batch_args == 2 else ()
-                result = self.logic_forward_batch(torch.as_tensor([[pseudo_label]]), *args)
+                # Use the same precision as the tensor search vocabulary.
+                dtype = np.asarray(self.pseudo_label_list).dtype
+                labels = torch.from_numpy(np.asarray([[pseudo_label]], dtype=dtype))
+                result = self.logic_forward_batch(labels, *args)
                 value = result[0, 0].tolist()
                 return tuple(value) if isinstance(value, list) else value
 
@@ -95,15 +99,12 @@ class KBBase(ABC):
 
         argspec = inspect.getfullargspec(self.logic_forward)
         self._num_args = len(argspec.args) - 1
-        self._batch_args = 0
-        if hasattr(self, "logic_forward_batch"):
-            self._batch_args = len(inspect.signature(self.logic_forward_batch).parameters)
-            if self._batch_args not in (1, 2):
+        if type(self).logic_forward is getattr(type(self), "_batch_scalar", None):
+            self._num_args = self._batch_args
+            if not self._num_args:
                 raise TypeError("Expected logic_forward_batch(assignments[, examples])")
-            if type(self).logic_forward is getattr(type(self), "_batch_scalar", None):
-                self._num_args = self._batch_args
-                # The legacy cache does not namespace keys by rule.
-                self.use_cache = False
+            # The legacy cache does not namespace keys by rule.
+            self.use_cache = False
         if (
             self._num_args == 2 and self.use_cache
         ):  # If the logic_forward function has 2 arguments, then disable cache
@@ -113,6 +114,25 @@ class KBBase(ABC):
                 logger="current",
                 level=logging.WARNING,
             )
+
+    @cached_property
+    def _batch_args(self):
+        """Resolve batch support lazily so scalar KBs can keep unrelated methods."""
+        for owner in type(self).__mro__:
+            if "logic_forward_batch" in vars(owner):
+                break
+            if "logic_forward" in vars(owner):
+                # A newer scalar override invalidates an inherited batch rule.
+                return 0
+        try:
+            signature = inspect.signature(self.logic_forward_batch)
+            count = len(signature.parameters)
+            if count in (1, 2):
+                signature.bind(*([None] * count))
+                return count
+        except (TypeError, ValueError):
+            pass
+        return 0
 
     @abstractmethod
     def logic_forward(self, pseudo_label: List[Any], x: Optional[List[Any]] = None) -> Any:

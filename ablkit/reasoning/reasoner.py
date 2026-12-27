@@ -82,6 +82,10 @@ class Reasoner:
         cost matrix [B, N] on the pool device. Keep dist_func for scalar fallback.
     """
 
+    # Pickles written before tensor support omit both instance attributes.
+    backend = "python"
+    tensor_backend = None
+
     def __init__(
         self,
         kb: KBBase,

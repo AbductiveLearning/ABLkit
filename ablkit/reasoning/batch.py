@@ -65,10 +65,17 @@ def evaluate(kb, data, ids, assignments):
         args = ([data.X[i] for i in ids],)
     targets = [data.Y[i] for i in ids]
     y = torch.as_tensor(np.asarray(targets), device=assignments.device)
-    return match_targets(kb, assignments, y, args)
+    # KBBase._check_equal only applies max_err to Python numeric targets.
+    # Preserve that distinction before tensor conversion erases scalar types.
+    exact = None
+    if y.ndim == 1 and kb.max_err:
+        flags = [not isinstance(t, (int, float)) for t in targets]
+        if any(flags):
+            exact = torch.tensor(flags, device=y.device)[:, None]
+    return match_targets(kb, assignments, y, args, exact)
 
 
-def match_targets(kb, assignments, y, args):
+def match_targets(kb, assignments, y, args, exact=None):
     result = kb.logic_forward_batch(assignments, *args)
     shape = (*assignments.shape[:2], *y.shape[1:])
     if not torch.is_tensor(result) or result.shape != shape or result.device != y.device:
@@ -79,7 +86,8 @@ def match_targets(kb, assignments, y, args):
         return (result == y[:, None]).flatten(2).all(2)
     if not result.is_floating_point() and not y.is_floating_point() and kb.max_err < 1:
         return result == y[:, None]
-    return (result.double() - y[:, None].double()).abs() <= kb.max_err
+    close = (result.double() - y[:, None].double()).abs() <= kb.max_err
+    return close if exact is None else torch.where(exact, result == y[:, None], close)
 
 
 class CandidateBatch(NamedTuple):
@@ -300,7 +308,7 @@ class TensorBackend:
         plan = self.plans[key]
         step = max(1, self.max_elements // (width * m))
         lookup = {v: i for i, v in enumerate(vocab)}
-        identity = vocab == list(range(n))
+        identity = vocab == list(range(n)) and all(isinstance(v, int) for v in vocab)
         values = None if identity else torch.as_tensor(np.asarray(vocab), device=self.device)
         mapping = [r.label_to_idx[v] for v in vocab]
         remap = None if mapping == list(range(n)) else torch.tensor(mapping, device=self.device)
