@@ -7,7 +7,7 @@ import torch.nn as nn
 
 from ablkit.data.evaluation import SymbolAccuracy
 from ablkit.learning import MultiLabelABLModel, MultiLabelBasicNN
-from ablkit.reasoning import Reasoner
+from ablkit.reasoning import A3BLReasoner, Reasoner
 from ablkit.utils import ABLLogger, print_log
 
 from models.nn import ConceptNet
@@ -60,6 +60,10 @@ def parse_args():
         help="require more revision in reasoner (default : 3)",
     )
 
+    parser.add_argument(
+        "--a3bl", action="store_true",
+        help="use resident top-1 multi-label A3BL on CUDA without checkpointing",
+    )
     args = parser.parse_args()
     return args
 
@@ -85,12 +89,21 @@ def main():
     optimizer = optim.Adam(net.parameters(), lr=args.lr)
     use_cuda = not args.no_cuda and torch.cuda.is_available()
     device = torch.device("cuda" if use_cuda else "cpu")
+    if args.a3bl and (not use_cuda or args.epochs != 1):
+        raise ValueError("--a3bl requires CUDA and --epochs 1")
+    if args.a3bl:
+        size = BDDBridge._resolve_segment_size(args.segment_size, len(train_data[0]))
+        if not size:
+            raise ValueError("Empty training segment")
+        steps = (len(train_data[0]) + size - 1) // size
+    else:
+        steps = int(1 / args.segment_size) + 1
     scheduler = optim.lr_scheduler.OneCycleLR(
         optimizer,
         max_lr=args.lr,
         pct_start=0.15,
         epochs=args.loops,
-        steps_per_epoch=int(1 / args.segment_size) + 1,
+        steps_per_epoch=steps,
     )
 
     base_model = MultiLabelBasicNN(
@@ -110,6 +123,20 @@ def main():
 
     # Build knowledge base
     kb = BDDKB()
+
+    if args.a3bl:
+        reasoner = A3BLReasoner(
+            kb, backend="tensor", multi_label=True, topK=1,
+            max_revision=args.max_revision, require_more_revision=args.require_more_revision,
+        )
+        bridge = BDDBridge(model, reasoner, [SymbolAccuracy(), BDDReasoningMetric(kb)])
+        history = bridge.train_resident(
+            train_data, val_data=val_data, loops=args.loops,
+            segment_size=args.segment_size, reasoning_accuracy=True,
+        )
+        print_log(f"Final validation: {history['validation'][-1]}", logger="current")
+        bridge.test(test_data)
+        return
 
     # Create reasoner
     reasoner = Reasoner(

@@ -221,6 +221,21 @@ class SimpleBridge(BaseBridge):
         unlabel_data_examples.Y = unlabel_data_examples.Y + label_data_examples.Y
         return unlabel_data_examples
 
+    def train_resident(
+        self, train_data, *, loops, val_data=None, segment_size=1.0,
+        eval_interval=1, record_labels=False, reasoning_accuracy=False,
+    ):
+        """Run fixed-shape CUDA ABL or multi-label A3BL. See ACCELERATION.md.
+
+        Returns CUDA tensors for validation and optional label history. Uses
+        built-in tensor accuracy reductions instead of metric_list and bridge
+        hooks. Omit val_data to skip validation.
+        """
+        from .resident import train
+
+        return train(self, train_data, val_data, loops, segment_size, eval_interval,
+                     record_labels, reasoning_accuracy)
+
     def train(
         self,
         train_data: Union[ListData, Tuple[List[List[Any]], Optional[List[List[Any]]], List[Any]]],
